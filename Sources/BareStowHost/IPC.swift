@@ -62,14 +62,15 @@ public struct WorkerError: Error, Equatable, CustomStringConvertible, Sendable {
 /// Iterating the handle yields the user data written by the worker until the
 /// transport ends, and throws a ``WorkerError`` once the worker has reported a
 /// fault or exited without saying why. Whoever creates the handle must report
-/// the exit of the worker with ``exited(code:signal:)``.
+/// the exit of the worker with ``exited(code:signal:)``. Once the handle has
+/// closed, it no longer holds on to the transport or `kill`.
 public final class IPC: AsyncSequence, @unchecked Sendable {
   public typealias Element = Data
 
   /// The default number of seconds a terminating worker gets to stop and exit.
   public static let defaultGrace: TimeInterval = 5
 
-  private let kill: @Sendable () -> Void
+  private var kill: (@Sendable () -> Void)?
   private let grace: TimeInterval
   private let data: AsyncThrowingStream<Data, Error>
   private let dataContinuation: AsyncThrowingStream<Data, Error>.Continuation
@@ -203,7 +204,9 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
   ///   or a `TRANSPORT_ERROR` one if the transport failed.
   public func write(_ data: Data) async throws {
     try await withCheckedThrowingContinuation { continuation in
-      writes.yield((Frame.encode(Frame.user, data), continuation))
+      if case .terminated = writes.yield((Frame.encode(Frame.user, data), continuation)) {
+        continuation.resume(throwing: WorkerError("Worker closed", code: "WORKER_CLOSED"))
+      }
     }
   }
 
@@ -412,7 +415,7 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
 
       guard expired else { return }
 
-      kill()
+      locked { kill }?()
       propagate(failure)
     }
 
@@ -429,11 +432,14 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
     let closing: (WorkerError?, [CheckedContinuation<Void, Never>])? = locked {
       if closed { return nil }
       closed = true
+      kill = nil
       defer { closeWaiters = [] }
       return (failure, closeWaiters)
     }
 
     guard let (failure, waiters) = closing else { return }
+
+    writes.finish()
 
     if let failure {
       settleReady(.failure(failure))
@@ -519,7 +525,7 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
     let killing = Task {
       try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
 
-      if !Task.isCancelled { kill() }
+      if !Task.isCancelled { self.locked { self.kill }?() }
     }
 
     writes.yield((Frame.control("terminate"), nil))
