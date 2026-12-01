@@ -508,6 +508,44 @@ final class IPCTests: XCTestCase {
     }
   }
 
+  func testReleasesTheTransportAndKillOnceClosed() async throws {
+    final class Captured: Sendable {}
+
+    weak var transport: End?
+    weak var captured: Captured?
+
+    let (ipc, worker): (IPC, Worker) = {
+      let (left, right) = pair()
+      let object = Captured()
+      transport = left
+      captured = object
+      return (IPC(left, kill: { _ = object }), Worker(right))
+    }()
+
+    let exiting = Task {
+      _ = await worker.receive("terminate")
+      try await worker.send("exit", ["code": 0])
+      worker.close()
+    }
+
+    await ipc.terminate()
+    try await exiting.value
+
+    for _ in 0..<100 where transport != nil || captured != nil {
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    XCTAssertNil(transport)
+    XCTAssertNil(captured)
+
+    do {
+      try await ipc.write(Data("late".utf8))
+      XCTFail("write succeeded")
+    } catch let error as WorkerError {
+      XCTAssertEqual(error.code, "WORKER_CLOSED")
+    }
+  }
+
   private func seenEnd(_ end: End) async {
     await end.ended()
     try? await Task.sleep(nanoseconds: 10_000_000)
