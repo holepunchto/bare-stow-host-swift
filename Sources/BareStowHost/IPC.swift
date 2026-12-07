@@ -70,10 +70,16 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
   /// The default number of seconds a terminating worker gets to stop and exit.
   public static let defaultGrace: TimeInterval = 5
 
+  /// Yields each time the worker reports that its bundle was started again in
+  /// place and is ready, such as after a change during development, but not
+  /// for the first start. It finishes once the handle closes.
+  public let reloads: AsyncStream<Void>
+
   private var kill: (@Sendable () -> Void)?
   private let grace: TimeInterval
   private let data: AsyncThrowingStream<Data, Error>
   private let dataContinuation: AsyncThrowingStream<Data, Error>.Continuation
+  private let reloadsContinuation: AsyncStream<Void>.Continuation
   private let writes: AsyncStream<(Data, CheckedContinuation<Void, Error>?)>.Continuation
 
   private let lock = NSLock()
@@ -122,6 +128,7 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
     self.grace = grace
 
     (data, dataContinuation) = AsyncThrowingStream.makeStream()
+    (reloads, reloadsContinuation) = AsyncStream.makeStream()
 
     let (pending, writes) = AsyncStream<(Data, CheckedContinuation<Void, Error>?)>.makeStream()
 
@@ -335,6 +342,8 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
           )
         )
       }
+    case "reload":
+      reloadsContinuation.yield()
     case "error":
       fail(
         WorkerError(
@@ -444,9 +453,11 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
     if let failure {
       settleReady(.failure(failure))
       dataContinuation.finish(throwing: failure)
+      reloadsContinuation.finish()
     } else {
       settleReady(.failure(WorkerError("Worker closed before ready", code: "WORKER_CLOSED")))
       dataContinuation.finish()
+      reloadsContinuation.finish()
     }
 
     for waiter in waiters { waiter.resume() }
@@ -465,6 +476,7 @@ public final class IPC: AsyncSequence, @unchecked Sendable {
   private func propagate(_ error: WorkerError) {
     settleReady(.failure(error))
     dataContinuation.finish(throwing: error)
+    reloadsContinuation.finish()
 
     if locked({ transportEnded }) { finishClosing() }
 

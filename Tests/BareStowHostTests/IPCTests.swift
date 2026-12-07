@@ -125,6 +125,32 @@ final class IPCTests: XCTestCase {
     XCTAssertNil(end)
   }
 
+  func testYieldsReloadsUntilTheHandleCloses() async throws {
+    let (left, right) = pair()
+    let ipc = IPC(left, kill: { left.close() })
+    let worker = Worker(right)
+
+    try await worker.send("ready")
+    try await ipc.ready()
+
+    var reloads = ipc.reloads.makeAsyncIterator()
+
+    try await worker.send("reload")
+    try await worker.send("reload")
+
+    let first: Void? = await reloads.next()
+    let second: Void? = await reloads.next()
+
+    try await worker.send("exit", ["code": 0])
+    worker.close()
+
+    let end: Void? = await reloads.next()
+
+    XCTAssertNotNil(first)
+    XCTAssertNotNil(second)
+    XCTAssertNil(end)
+  }
+
   func testTerminateReturnsTheExitCode() async throws {
     let (left, right) = pair()
     let ipc = IPC(left, kill: { left.close() })
